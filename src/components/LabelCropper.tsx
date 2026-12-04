@@ -20,6 +20,7 @@ import {
   Scissors,
   ShieldCheck,
   SlidersHorizontal,
+  AlertTriangle,
 } from "lucide-react";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
@@ -34,7 +35,9 @@ interface CropBox {
 }
 
 interface BatchStats {
-  total: number;
+  totalPackets: number;
+  totalUnits: number;
+  multiQtyCount: number;
   skus: Record<string, number>;
   downloadUrl: string;
   fileName: string;
@@ -44,11 +47,12 @@ export default function LabelCropper() {
   const [files, setFiles] = useState<File[]>([]);
   const [marketplace, setMarketplace] = useState<Marketplace>("flipkart");
   const [sortBySku, setSortBySku] = useState<boolean>(true);
+  const [includeManifestSlip, setIncludeManifestSlip] = useState<boolean>(true);
+  const [highlightMultiQty, setHighlightMultiQty] = useState<boolean>(true);
   const [processing, setProcessing] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [copiedManifest, setCopiedManifest] = useState<boolean>(false);
   const [stats, setStats] = useState<BatchStats | null>(null);
-  const [includeManifestSlip, setIncludeManifestSlip] = useState<boolean>(true);
 
   const formatBytes = (bytes: number) => {
     if (bytes < 1024) return `${bytes} B`;
@@ -92,25 +96,71 @@ export default function LabelCropper() {
     setStats(null);
   };
 
-  const extractSkuFromText = (text: string, platform: Marketplace): string => {
+  const extractLineItemsFromText = (
+    text: string,
+    platform: Marketplace
+  ): { skus: string[]; totalQty: number } => {
     const clean = text.replace(/\s+/g, " ");
-    if (platform === "meesho") {
-      const match = clean.match(/SKU\s*[:\-]?\s*([A-Za-z0-9\-_]+)/i);
-      if (match && match[1] && match[1].toLowerCase() !== "id") return match[1].toUpperCase();
-    } else if (platform === "flipkart") {
-      const tableMatch = clean.match(
-        /SKU ID\s*\|\s*Description\s*(?:QTY)?\s*\d*\s*([^|]+?)(?=\s+(?:FMPC|AWB|Not for resale|\d+\s+FMPC))/i
+
+    if (platform === "flipkart") {
+      // Isolate SKU table section between "SKU ID | Description" and "FMPP/FMPC/AWB/Not for resale"
+      const tableSection = clean.match(
+        /SKU ID\s*\|\s*Description\s*(?:QTY)?\s*(.+?)(?=\s+(?:FMP[A-Z0-9]+|AWB|Not for resale|Printed at))/i
       );
-      if (tableMatch && tableMatch[1]) {
-        const snippet = tableMatch[1].trim().split(/\s+/).slice(0, 4).join(" ");
-        if (snippet) return snippet.toUpperCase();
+
+      if (tableSection && tableSection[1]) {
+        const rowsText = tableSection[1].trim();
+        // Match rows like: "1 <sku | desc> 1" and "2 <sku | desc> 1"
+        const rowRegex = /(?:^|\s)\d+\s+([^|]+?)\s*\|[^|]*?\s+(\d{1,2})(?=\s+\d+\s+[^|]+\||\s*$)/g;
+        const foundSkus: string[] = [];
+        let qtySum = 0;
+        let match;
+
+        while ((match = rowRegex.exec(rowsText)) !== null) {
+          const rawSku = match[1].trim().toUpperCase();
+          const rowQty = parseInt(match[2], 10);
+          if (rawSku) foundSkus.push(rawSku);
+          if (!isNaN(rowQty) && rowQty >= 1 && rowQty <= 50) qtySum += rowQty;
+        }
+
+        if (foundSkus.length > 0) {
+          return {
+            skus: foundSkus,
+            totalQty: qtySum > 0 ? qtySum : foundSkus.length,
+          };
+        }
       }
-      const fallbackMatch = clean.match(/SKU\s*(?:ID)?\s*[:\-]?\s*([A-Za-z0-9\-_]+)/i);
-      if (fallbackMatch && fallbackMatch[1] && fallbackMatch[1].toLowerCase() !== "id") {
-        return fallbackMatch[1].toUpperCase();
-      }
+
+      // Fallback single-item Flipkart match
+      const fallbackSku = clean.match(/SKU\s*(?:ID)?\s*[:\-]?\s*([A-Za-z0-9\-_]+)/i);
+      const fallbackQty = clean.match(/\b([2-9]|[1-4]\d)\s+(?=FMP[A-Z]\d)/i);
+      return {
+        skus:
+          fallbackSku && fallbackSku[1] && fallbackSku[1].toLowerCase() !== "id"
+            ? [fallbackSku[1].toUpperCase()]
+            : ["UNASSIGNED-SKU"],
+        totalQty: fallbackQty ? parseInt(fallbackQty[1], 10) : 1,
+      };
     }
-    return "UNASSIGNED-SKU";
+
+    // Meesho label
+    const meeshoSku = clean.match(/SKU\s*[:\-]?\s*([A-Za-z0-9\-_]+)/i);
+    const skuName =
+      meeshoSku && meeshoSku[1] && meeshoSku[1].toLowerCase() !== "id"
+        ? meeshoSku[1].toUpperCase()
+        : "UNASSIGNED-SKU";
+
+    const explicitQty = clean.match(/(?:Qty|Quantity)\s*[:\-]?\s*(\d{1,2})\b/i);
+    const sizeQtyMatch = clean.match(
+      /\b(?:Free\s*Size|XS|S|M|L|XL|XXL|XXXL|2XL|3XL|4XL|5XL)\s+([2-9]|[1-4]\d)\b/i
+    );
+    const qty = explicitQty
+      ? parseInt(explicitQty[1], 10)
+      : sizeQtyMatch
+      ? parseInt(sizeQtyMatch[1], 10)
+      : 1;
+
+    return { skus: [skuName], totalQty: qty >= 1 && qty <= 50 ? qty : 1 };
   };
 
   const extractCourierFromText = (text: string): string => {
@@ -128,7 +178,8 @@ export default function LabelCropper() {
 
   const drawThermalSummarySlip = async (
     pdfDoc: PDFDocument,
-    totalLabels: number,
+    totalPackets: number,
+    totalUnits: number,
     skuCounts: Record<string, number>,
     courierCounts: Record<string, number>,
     platform: Marketplace
@@ -164,7 +215,12 @@ export default function LabelCropper() {
       hour: "2-digit",
       minute: "2-digit",
     });
-    page.drawText(`Total: ${totalLabels} Pkts  |  ${nowText}`, {
+    const countSummary =
+      totalUnits > totalPackets
+        ? `${totalPackets} Pkts (${totalUnits} Pcs)  |  ${nowText}`
+        : `Total: ${totalPackets} Pkts  |  ${nowText}`;
+
+    page.drawText(countSummary, {
       x: 16,
       y,
       size: 7.5,
@@ -226,7 +282,7 @@ export default function LabelCropper() {
       font: bold,
       color: rgb(0, 0, 0),
     });
-    page.drawText("QTY", {
+    page.drawText("PCS", {
       x: W - 36,
       y,
       size: 8.5,
@@ -353,10 +409,14 @@ export default function LabelCropper() {
 
     try {
       const mergedPdf = await PDFDocument.create();
+      const boldFont = await mergedPdf.embedFont(StandardFonts.HelveticaBold);
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const allPages: { srcDoc: PDFDocument; pageIndex: number; sku: string; pdfJsPage: any }[] = [];
+      const allPages: { srcDoc: PDFDocument; pageIndex: number; sku: string; qty: number; pdfJsPage: any }[] = [];
       const skuCounter: Record<string, number> = {};
       const courierCounter: Record<string, number> = {};
+      let totalUnitsCount = 0;
+      let multiQtyOrders = 0;
 
       for (const file of files) {
         const arrayBuffer = await file.arrayBuffer();
@@ -370,12 +430,23 @@ export default function LabelCropper() {
           const content = await page.getTextContent();
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const pageText = content.items.map((item: any) => item.str).join(" ");
-          const sku = extractSkuFromText(pageText, marketplace);
+          const { skus: pageSkus, totalQty: qty } = extractLineItemsFromText(pageText, marketplace);
+          const primarySku = pageSkus[0] || "UNASSIGNED-SKU";
           const courier = extractCourierFromText(pageText);
 
-          skuCounter[sku] = (skuCounter[sku] || 0) + 1;
+          if (pageSkus.length > 1) {
+            for (const s of pageSkus) {
+              skuCounter[s] = (skuCounter[s] || 0) + 1;
+            }
+          } else {
+            skuCounter[primarySku] = (skuCounter[primarySku] || 0) + qty;
+          }
+
           courierCounter[courier] = (courierCounter[courier] || 0) + 1;
-          allPages.push({ srcDoc, pageIndex: i, sku, pdfJsPage: page });
+          totalUnitsCount += qty;
+          if (qty > 1) multiQtyOrders += 1;
+
+          allPages.push({ srcDoc, pageIndex: i, sku: primarySku, qty, pdfJsPage: page });
         }
       }
 
@@ -387,6 +458,7 @@ export default function LabelCropper() {
         await drawThermalSummarySlip(
           mergedPdf,
           allPages.length,
+          totalUnitsCount,
           skuCounter,
           courierCounter,
           marketplace
@@ -409,19 +481,43 @@ export default function LabelCropper() {
         });
 
         const newPage = mergedPdf.addPage([THERMAL_W, THERMAL_H]);
-        const scale = Math.min(THERMAL_W / box.w, THERMAL_H / box.h);
+        const showBanner = highlightMultiQty && item.qty > 1;
+        const bannerHeight = showBanner ? 16 : 0;
+        const availH = THERMAL_H - bannerHeight;
+
+        const scale = Math.min(THERMAL_W / box.w, availH / box.h);
         const drawW = box.w * scale;
         const drawH = box.h * scale;
 
         newPage.drawPage(embeddedPage, {
           x: (THERMAL_W - drawW) / 2,
-          y: (THERMAL_H - drawH) / 2,
+          y: bannerHeight + (availH - drawH) / 2,
           width: drawW,
           height: drawH,
         });
+
+        // Safe non-overlapping bottom margin strip for multi-qty orders
+        if (showBanner) {
+          newPage.drawRectangle({
+            x: 8,
+            y: 3,
+            width: THERMAL_W - 16,
+            height: 13,
+            color: rgb(0, 0, 0),
+          });
+          const alertText = `MULTI-QTY ORDER: PACK ${item.qty} PCS`;
+          const textWidth = boldFont.widthOfTextAtSize(alertText, 7.5);
+          newPage.drawText(alertText, {
+            x: (THERMAL_W - textWidth) / 2,
+            y: 6.5,
+            size: 7.5,
+            font: boldFont,
+            color: rgb(1, 1, 1),
+          });
+        }
       }
 
-     const pdfBytes = await mergedPdf.save();
+      const pdfBytes = await mergedPdf.save();
       const blob = new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" });
       const url = URL.createObjectURL(blob);
       const fileName = `${marketplace}-4x6-thermal-labels-${Date.now()}.pdf`;
@@ -429,7 +525,9 @@ export default function LabelCropper() {
       triggerDownload(url, fileName);
 
       setStats({
-        total: allPages.length,
+        totalPackets: allPages.length,
+        totalUnits: totalUnitsCount,
+        multiQtyCount: multiQtyOrders,
         skus: skuCounter,
         downloadUrl: url,
         fileName,
@@ -447,7 +545,9 @@ export default function LabelCropper() {
     const lines = Object.entries(stats.skus)
       .map(([sku, count]) => `${sku} — ${count} pcs`)
       .join("\n");
-    navigator.clipboard.writeText(`Picking Manifest (${stats.total} Labels):\n${lines}`);
+    navigator.clipboard.writeText(
+      `Picking Manifest (${stats.totalPackets} Packets / ${stats.totalUnits} Pcs):\n${lines}`
+    );
     setCopiedManifest(true);
     setTimeout(() => setCopiedManifest(false), 2000);
   };
@@ -632,10 +732,17 @@ export default function LabelCropper() {
                     <CheckCircle2 className="w-5 h-5" />
                   </div>
                   <div>
-                    <h2 className="text-sm font-bold text-white">
-                      {stats.total} Labels Cropped & Ready
-                    </h2>
-                    <p className="text-xs text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-bold text-white">
+                        {stats.totalPackets} Labels Ready ({stats.totalUnits} Pcs)
+                      </h2>
+                      {stats.multiQtyCount > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-[11px] font-bold text-amber-300">
+                          <AlertTriangle className="w-3 h-3" /> {stats.multiQtyCount} Multi-Qty
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-0.5">
                       {Object.keys(stats.skus).length} unique SKU group(s) • 4×6 Thermal PDF
                     </p>
                   </div>
@@ -679,7 +786,7 @@ export default function LabelCropper() {
               <div>
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-2.5">
                   <Layers className="w-3.5 h-3.5 text-amber-400" />
-                  <span>SKU Picking Summary</span>
+                  <span>SKU Picking Summary (Total Pieces)</span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {Object.entries(stats.skus).map(([sku, count]) => (
@@ -689,7 +796,7 @@ export default function LabelCropper() {
                     >
                       <span className="font-mono text-zinc-300 truncate">{sku}</span>
                       <span className="inline-flex items-center gap-1 font-bold text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-md ml-2 shrink-0">
-                        <PackageCheck className="w-3 h-3" /> {count}
+                        <PackageCheck className="w-3 h-3" /> {count} pcs
                       </span>
                     </div>
                   ))}
@@ -777,6 +884,40 @@ export default function LabelCropper() {
                   />
                 </button>
               </div>
+
+              {/* Toggle 3: Multi-Qty Packer Alert */}
+              <div
+                onClick={() => setHighlightMultiQty(!highlightMultiQty)}
+                className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-zinc-950/90 hover:bg-zinc-950 border border-zinc-800/90 cursor-pointer transition select-none"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="p-2 rounded-lg bg-rose-500/10 text-rose-400 mt-0.5">
+                    <AlertTriangle className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold text-zinc-100">
+                      Multi-Qty Packer Alert (QTY &gt; 1)
+                    </p>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                      Prints safe bottom strip on 2+ pcs orders (zero barcode overlap)
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={highlightMultiQty}
+                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors ${
+                    highlightMultiQty ? "bg-rose-500" : "bg-zinc-700"
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                      highlightMultiQty ? "translate-x-4" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
 
             {/* Live 4x6 Thermal Blueprint Preview */}
@@ -803,6 +944,7 @@ export default function LabelCropper() {
                   </span>
                   <span className="font-mono text-[10px] text-zinc-400">
                     {sortBySku ? "SKU Sorted" : "Original Order"}
+                    {highlightMultiQty ? " • Qty Alert" : ""}
                   </span>
                 </div>
               </div>
