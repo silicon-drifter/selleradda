@@ -421,8 +421,8 @@ export default function LabelCropper() {
         });
       }
 
-      const pdfBytes = await mergedPdf.save();
-      const blob = new Blob([pdfBytes], { type: "application/pdf" });
+     const pdfBytes = await mergedPdf.save();
+      const blob = new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" });
       const url = URL.createObjectURL(blob);
       const fileName = `${marketplace}-4x6-thermal-labels-${Date.now()}.pdf`;
 
